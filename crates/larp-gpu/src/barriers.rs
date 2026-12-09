@@ -294,13 +294,47 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether the barrier range covers a valid flattened subresource index.
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], index: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if index >= total {
+        return false;
+    }
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] == index;
+    }
+    let coords = [index % mips, (index / mips) % slices, index / (mips * slices)];
+    coords.iter().zip(sub.chunks_exact(2)).all(|(&v, range)| {
+        v >= range[0] && v - range[0] < range[1]
+    })
+}
+
+/// Apply recorded barrier ranges in order to the submitted subresource layout.
+pub(crate) fn resolve_subresource_layout(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    index: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    if index >= mips.checked_mul(slices)?.checked_mul(planes)? {
+        return None;
+    }
+    Some(entries.into_iter().fold(initial, |layout, (range, next)| {
+        if subresource_in_range(shape, range, index) { next } else { layout }
+    }))
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -1657,5 +1691,39 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+}
+
+#[cfg(test)]
+mod personal_readback_layout_tests {
+    use super::*;
+
+    #[test]
+    fn copy_source_layout_compatibility() {
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE));
+        }
+        for layout in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE));
+        }
+    }
+
+    #[test]
+    fn range_order_and_invalid_indices() {
+        let shape = [4, 3, 2];
+        let entries = [
+            (WHOLE, LAYOUT_SHADER_RESOURCE),
+            ([2, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+        ];
+        for (index, expected) in [(0, LAYOUT_COPY_SOURCE), (2, LAYOUT_RENDER_TARGET), (9, LAYOUT_UNORDERED_ACCESS), (21, LAYOUT_SHADER_RESOURCE)] {
+            assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, index), Some(expected));
+        }
+        for index in [24, 25, u32::MAX] {
+            assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, index), None);
+        }
+        assert_eq!(resolve_subresource_layout([0, 3, 2], LAYOUT_COMMON, entries, 0), None);
+        assert_eq!(resolve_subresource_layout([u32::MAX, 2, 1], LAYOUT_COMMON, entries, 0), None);
     }
 }

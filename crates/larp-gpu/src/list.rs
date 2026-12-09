@@ -1628,7 +1628,7 @@ fn read_back(
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
-/// False if there is no list or host copy.
+/// False if the list, host copy or requested subresource is missing.
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
@@ -1637,8 +1637,24 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
+    };
+    let texture = &copy.texture;
+    // Backport of LarpCity PR #2259: synchronize title-managed capture textures
+    // before reading them back, including AMD compressed render targets.
+    let title_managed = copy.rest().is_none();
+    let bracket = if title_managed {
+        let Some(layout) = list.layout_of_now(&copy, subresource) else {
+            return false;
+        };
+        if crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE) {
+            None
+        } else {
+            Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], layout, crate::barriers::ACCESS_COPY_SOURCE))
+        }
+    } else {
+        None
     };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -1647,6 +1663,11 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([before, _]) = bracket {
+        crate::barriers::record_textures(&list.list, &[before]);
+    } else if title_managed {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1661,6 +1682,11 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    if let Some([_, after]) = bracket {
+        crate::barriers::record_textures(&list.list, &[after]);
+    } else if title_managed {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
     true
